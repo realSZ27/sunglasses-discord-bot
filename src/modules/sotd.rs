@@ -109,8 +109,9 @@ pub fn on_request_message(msg: &Message, config: &Config) {
             q.count += n;
             q.recent.push((msg.id, n));
         }
-        request_sticky_update();
     }
+
+    request_sticky_update();
 }
 
 /// Spawn once at startup. The only task that ever touches the sticky, which
