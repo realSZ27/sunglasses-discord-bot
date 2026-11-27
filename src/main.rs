@@ -13,7 +13,10 @@ use tracing_subscriber::EnvFilter;
 mod modules;
 
 use crate::modules::sotd::*;
-struct Handler;
+
+struct Handler {
+    config: Config,
+}
 
 static SCHEDULER_STARTED: OnceLock<()> = OnceLock::new();
 
@@ -28,10 +31,13 @@ impl EventHandler for Handler {
 
         debug!("Current time is {}", Local::now().format("%H:%M:%S"));
 
-        let config = Config::new();
+        let config = self.config.clone();
 
-        print_new_links(&ctx, &config).await;
-        update_queue_sticky(&ctx, &config).await.ok();
+        // restore the queue count (from the sticky message, no history scan)
+        // and start the single task that is allowed to repost the sticky
+        init_queue_count(&ctx, &config).await;
+        spawn_sticky_worker(ctx.clone(), config.clone());
+        request_sticky_update();
 
         // run once when the bot starts up
         let should = should_run_sotd(&ctx, &config).await;
@@ -41,7 +47,7 @@ impl EventHandler for Handler {
             post_song_of_the_day(&ctx, &config).await;
         }
 
-        // schedules the sotd check for every day at noon
+        // schedules the sotd check
         let sched = JobScheduler::new().await.unwrap();
 
         // "0 * * * * *" "0 12 * * * *"
@@ -56,7 +62,6 @@ impl EventHandler for Handler {
                         debug!("Should run SOTD? {}", should);
 
                         if should {
-                            print_new_links(&ctx, &config).await;
                             post_song_of_the_day(&ctx, &config).await;
                         }
                     })
@@ -161,16 +166,10 @@ impl EventHandler for Handler {
         }
     }
 
-    async fn message(&self, ctx: Context, msg: Message) {
-        let config = Config::new();
-
-        if msg.channel_id == config.song_request_channel_id
-            && !msg.author.bot
-        {
-            if let Err(err) = update_queue_sticky(&ctx, &config).await {
-                tracing::warn!("Failed to update sticky: {}", err);
-            }
-        }
+    async fn message(&self, _ctx: Context, msg: Message) {
+        // Only counts messages in the request channel that contain a track
+        // link, then pings the sticky worker. No network calls here.
+        on_request_message(&msg, &self.config);
     }
 }
 
@@ -191,7 +190,9 @@ async fn main() {
     // Create a new instance of the Client, logging in as a bot.
     let mut client = Client::builder(&token, intents)
         .register_songbird()
-        .event_handler(Handler)
+        .event_handler(Handler {
+            config: Config::new(),
+        })
         .await
         .expect("Error creating client");
 
